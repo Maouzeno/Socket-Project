@@ -39,6 +39,7 @@ def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
     Raises:
         ConnectionError: If the remote peer closes the socket before all bytes arrive.
     """
+    # TCP is a byte stream, so recv() may return fewer bytes than requested.
     chunks = bytearray()
     while len(chunks) < num_bytes:
         # Only request the remaining byte count so we never over-read into the next TCP frame (e.g. BYE|).
@@ -119,6 +120,7 @@ def receive_file(sock: socket.socket, filename: str, file_size: int, sender_name
             output_file.write(chunk)
             received += len(chunk)
 
+            # Report progress from the receiving side without blocking the chat listener thread.
             percent = int((received * 100) / file_size) if file_size else 100
             print_callback(
                 f"\r[FILE] Receiving {filename} from {sender_name}: "
@@ -200,6 +202,7 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
                 # sendall() loops internally until the OS accepts every byte of `chunk` into the TCP buffer.
                 sock.sendall(chunk)
                 sent += len(chunk)
+                # Update the UI callback periodically while leaving file data as a binary stream.
                 percent = int((sent * 100) / file_size) if file_size else 100
                 print_callback(
                     f"\r[FILE] Sending {filename}: "

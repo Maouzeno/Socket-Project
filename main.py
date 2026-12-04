@@ -34,21 +34,11 @@ def parse_args():
     Returns:
         argparse.Namespace: Parsed CLI options (name, port, udp_port, broadcast).
     """
-    parser = argparse.ArgumentParser(description="LAN Chat & File Sharing")
-    parser.add_argument("--name", type=str, default="", help="Your display name")
-    parser.add_argument("--port", type=int, default=0, help="Your listening TCP port")
-    parser.add_argument(
-        "--udp-port",
-        type=int,
-        default=config.UDP_PORT,
-        help=f"UDP discovery port (default: {config.UDP_PORT})",
-    )
-    parser.add_argument(
-        "--broadcast",
-        type=str,
-        default=config.BROADCAST_ADDRESS,
-        help=f"UDP broadcast address (default: {config.BROADCAST_ADDRESS})",
-    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--name", type=str, default="")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--udp-port", type=int, default=config.UDP_PORT)
+    parser.add_argument("--broadcast", type=str, default=config.BROADCAST_ADDRESS)
     return parser.parse_args()
 
 
@@ -122,8 +112,7 @@ def main():
         """
         with shared_state.state_lock:
             online_copy = {
-                peer: info.copy()
-                for peer, info in shared_state.online_users.items()
+                peer: info.copy() for peer, info in shared_state.online_users.items()
             }
             active_peer = shared_state.active_chat_user
             history_copy = list(shared_state.chat_histories.get(active_peer, [])) if active_peer else []

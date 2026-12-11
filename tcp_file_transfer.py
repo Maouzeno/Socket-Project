@@ -21,25 +21,7 @@ CHUNK_SIZE = 64 * 1024
 
 
 def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
-    """
-    Loop on sock.recv() until exactly `num_bytes` bytes have been read from the TCP stream.
-
-    Why this is required in TCP networking:
-    TCP delivers a stream of bytes, not fixed-size packets. Calling sock.recv(65536) might
-    return only 1460 bytes (one Ethernet MTU segment). Looping until len(chunks) == num_bytes
-    guarantees complete, uncorrupted framing.
-
-    Args:
-        sock (socket.socket): Connected TCP socket.
-        num_bytes (int): Exact number of bytes to read.
-
-    Returns:
-        bytes: Byte object of exact length `num_bytes`.
-
-    Raises:
-        ConnectionError: If the remote peer closes the socket before all bytes arrive.
-    """
-    # TCP is a byte stream, so recv() may return fewer bytes than requested.
+    """Read exactly num_bytes from sock or raise ConnectionError."""
     chunks = bytearray()
     while len(chunks) < num_bytes:
         # Only request the remaining byte count so we never over-read into the next TCP frame (e.g. BYE|).
@@ -82,24 +64,7 @@ def _unique_download_path(filename: str) -> str:
 
 
 def receive_file(sock: socket.socket, filename: str, file_size: int, sender_name: str, print_callback: Optional[Callable[[str], None]] = None) -> str:
-    """
-    Read exactly `file_size` raw binary bytes from `sock` in chunks and save them to `downloads/`.
-    Called by tcp_chat.peer_listener() immediately after parsing a "FILE|<filename>|<size>|" header.
-
-    Args:
-        sock (socket.socket): Connected TCP socket positioned at byte 0 of the file payload.
-        filename (str): Name of the incoming file.
-        file_size (int): Expected byte length of the file from the FILE header.
-        sender_name (str): Username of the peer sending the file (for progress/log display).
-        print_callback (Callable[[str], None] | None): Optional thread-safe callback for progress/status updates.
-
-    Returns:
-        str: Final local path where the received file was saved.
-
-    Raises:
-        ValueError: If file_size is negative.
-        ConnectionError / OSError: Re-raised after cleaning up any partial file on disk.
-    """
+    """Stream file_size bytes from sock and save to downloads/."""
     if file_size < 0:
         raise ValueError("File size cannot be negative.")
 
@@ -151,24 +116,9 @@ def receive_file(sock: socket.socket, filename: str, file_size: int, sender_name
 
 
 def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], None]) -> None:
-    """
-    Worker function (run inside a background thread by send_file_async) that opens a dedicated
-    TCP connection to `peer_name`, streams the file in 64 KB chunks, and closes the socket.
-
-    TCP sequence sent on this temporary connection:
-        1. FILE_IDENT|<my_name>|
-        2. FILE|<filename>|<file_size>|
-        3. <raw binary bytes in 64 KB chunks>
-        4. BYE|
-
-    Args:
-        peer_name (str): Target peer's username (looked up in shared_state.online_users).
-        filepath (str): Local path of the file to send.
-        print_callback (Callable[[str], None]): Thread-safe callback for progress and completion logs.
-    """
+    """Connect to peer over a dedicated TCP socket and stream filepath."""
     sock = None
     try:
-        # 1. Look up the peer's IP/TCP port and our own username safely under state_lock.
         with shared_state.state_lock:
             peer_info = shared_state.online_users.get(peer_name)
             my_name = shared_state.my_info["name"]
@@ -181,18 +131,14 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
         # Replace '|' in filename so the receiver's header_reader() never splits the filename into two fields.
         filename = os.path.basename(filepath).replace("|", "_")
 
-        # 2. Open a dedicated TCP socket for this file transfer so chat messages on active_connections
-        #    cannot interleave with or be blocked by file bytes.
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5.0)  # Prevent hanging forever if the peer just crashed or is unreachable.
+        sock.settimeout(5.0)
         sock.connect((peer_info["ip"], peer_info["port"]))
-        sock.settimeout(None)  # Disable timeout once connected so large/slow transfers don't abort.
+        sock.settimeout(None)
 
-        # 3. Identify sender via FILE_IDENT (keeps receiver's chat socket intact), then send FILE header.
         sock.sendall(protocol.encode_tcp_file_ident(my_name))
         sock.sendall(protocol.encode_tcp_file_header(filename, file_size))
 
-        # 4. Read file from disk in binary mode ("rb") and push chunks over TCP via sendall().
         sent = 0
         with open(filepath, "rb") as file:
             while True:
@@ -209,7 +155,6 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
                     f"{percent}% ({sent}/{file_size} bytes)"
                 )
 
-        # 5. Send BYE| so the remote peer_listener exits cleanly without logging a connection-lost error.
         sock.sendall(protocol.encode_tcp_bye())
         with shared_state.state_lock:
             shared_state.chat_histories.setdefault(peer_name, []).append(
@@ -229,18 +174,7 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
 
 
 def send_file_async(peer_name: str, filepath: str, print_callback: Optional[Callable[[str], None]] = None) -> threading.Thread:
-    """
-    Launch a non-blocking background daemon thread to transfer `filepath` to `peer_name`.
-    Running file I/O and network sends off the main thread keeps the Tkinter UI responsive.
-
-    Args:
-        peer_name (str): Recipient's username.
-        filepath (str): Local path to the file to send.
-        print_callback (Callable[[str], None] | None): Optional thread-safe progress/status callback.
-
-    Returns:
-        threading.Thread: The started background worker thread.
-    """
+    """Send filepath to peer_name in a background daemon thread."""
     callback = print_callback or print
     worker = threading.Thread(
         target=_send_file,

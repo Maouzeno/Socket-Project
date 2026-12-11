@@ -1,3 +1,12 @@
+"""
+TCP Binary File Transfer Module.
+
+Architecture:
+- File transfers stream binary data in 64 KB chunks to avoid loading huge files into RAM.
+- Sending uses a DEDICATED temporary TCP connection per file (FILE_IDENT -> FILE -> bytes -> BYE -> close)
+  so large file transfers never block, delay, or corrupt ongoing TCP chat messages.
+"""
+
 import os
 import socket
 import shared_state
@@ -7,6 +16,7 @@ from typing import Callable, Optional
 import protocol
 
 
+# Read/write buffer size per chunk (64 KB): balances low memory usage with high LAN throughput.
 CHUNK_SIZE = 64 * 1024
 
 
@@ -14,6 +24,7 @@ def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
     """Read exactly num_bytes from sock or raise ConnectionError."""
     chunks = bytearray()
     while len(chunks) < num_bytes:
+        # Only request the remaining byte count so we never over-read into the next TCP frame (e.g. BYE|).
         chunk = sock.recv(num_bytes - len(chunks))
         if not chunk:
             raise ConnectionError("Socket closed prematurely while reading file data.")
@@ -22,7 +33,18 @@ def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
 
 
 def _unique_download_path(filename: str) -> str:
-    """Return a non-conflicting path inside downloads/."""
+    """
+    Compute a safe, collision-free file path inside the local `downloads/` directory.
+
+    Args:
+        filename (str): Original filename sent in the FILE header.
+
+    Returns:
+        str: Path under `downloads/` that does not overwrite any existing file
+             (appends _1, _2, ... if a file with the same name already exists).
+    """
+    # os.path.basename() strips directory components (e.g., "../../evil.exe" -> "evil.exe")
+    # to prevent path-traversal attacks from remote peers.
     safe_name = os.path.basename(filename)
     if not safe_name:
         safe_name = "received_file"
@@ -51,15 +73,19 @@ def receive_file(sock: socket.socket, filename: str, file_size: int, sender_name
     output_file = None
 
     try:
+        # Open in binary write mode ("wb") so bytes are written verbatim without newline conversion.
         output_file = open(output_path, "wb")
         received = 0
 
+        # Stream chunks directly to disk until the exact declared file_size has been received.
         while received < file_size:
+            # Clamp the final read so we stop at the exact end of the file and don't consume trailing "BYE|".
             chunk_size = min(CHUNK_SIZE, file_size - received)
             chunk = recv_exact(sock, chunk_size)
             output_file.write(chunk)
             received += len(chunk)
 
+            # Report progress from the receiving side without blocking the chat listener thread.
             percent = int((received * 100) / file_size) if file_size else 100
             print_callback(
                 f"\r[FILE] Receiving {filename} from {sender_name}: "
@@ -74,6 +100,7 @@ def receive_file(sock: socket.socket, filename: str, file_size: int, sender_name
         )
         return output_path
     except Exception as error:
+        # Clean up half-downloaded corrupt files if the TCP connection drops mid-transfer.
         if output_file is not None:
             output_file.close()
         try:
@@ -101,6 +128,7 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
             return
 
         file_size = os.path.getsize(filepath)
+        # Replace '|' in filename so the receiver's header_reader() never splits the filename into two fields.
         filename = os.path.basename(filepath).replace("|", "_")
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -117,8 +145,10 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
                 chunk = file.read(CHUNK_SIZE)
                 if not chunk:
                     break
+                # sendall() loops internally until the OS accepts every byte of `chunk` into the TCP buffer.
                 sock.sendall(chunk)
                 sent += len(chunk)
+                # Update the UI callback periodically while leaving file data as a binary stream.
                 percent = int((sent * 100) / file_size) if file_size else 100
                 print_callback(
                     f"\r[FILE] Sending {filename}: "
@@ -126,11 +156,16 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
                 )
 
         sock.sendall(protocol.encode_tcp_bye())
+        with shared_state.state_lock:
+            shared_state.chat_histories.setdefault(peer_name, []).append(
+                f"[Me]: [FILE] Sent '{filename}' ({file_size} bytes)"
+            )
         print_callback(f"[OK] Finished sending {filename}")
 
     except (ConnectionError, OSError, socket.error) as error:
         print_callback(f"[ERROR] Failed to send {filepath}: {error}")
     finally:
+        # Always close the dedicated temporary file socket (never touches active chat sockets).
         if sock is not None:
             try:
                 sock.close()

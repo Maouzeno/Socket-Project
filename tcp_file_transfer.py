@@ -11,6 +11,7 @@ CHUNK_SIZE = 64 * 1024
 
 
 def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
+    """Read exactly num_bytes from sock or raise ConnectionError."""
     chunks = bytearray()
     while len(chunks) < num_bytes:
         chunk = sock.recv(num_bytes - len(chunks))
@@ -21,6 +22,7 @@ def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
 
 
 def _unique_download_path(filename: str) -> str:
+    """Return a non-conflicting path inside downloads/."""
     safe_name = os.path.basename(filename)
     if not safe_name:
         safe_name = "received_file"
@@ -40,6 +42,7 @@ def _unique_download_path(filename: str) -> str:
 
 
 def receive_file(sock: socket.socket, filename: str, file_size: int, sender_name: str, print_callback: Optional[Callable[[str], None]] = None) -> str:
+    """Stream file_size bytes from sock and save to downloads/."""
     if file_size < 0:
         raise ValueError("File size cannot be negative.")
 
@@ -85,55 +88,10 @@ def receive_file(sock: socket.socket, filename: str, file_size: int, sender_name
         raise
 
 
-# def _send_file(sock: socket.socket, filepath: str, print_callback: Callable[[str], None]) -> None:
-#     try:
-#         file_size = os.path.getsize(filepath)
-#         filename = os.path.basename(filepath)
-#         sock.sendall(protocol.encode_tcp_file_header(filename, file_size))
-
-#         sent = 0
-#         with open(filepath, "rb") as file:
-#             while True:
-#                 chunk = file.read(CHUNK_SIZE)
-#                 if not chunk:
-#                     break
-#                 sock.sendall(chunk)
-#                 sent += len(chunk)
-#                 percent = int((sent * 100) / file_size) if file_size else 100
-#                 print_callback(
-#                     f"\r[FILE] Sending {filename}: "
-#                     f"{percent}% ({sent}/{file_size} bytes)"
-#                 )
-
-#         print_callback(
-#             f"\033[32m[OK]\033[0m Finished sending {filename}"
-#         )
-#     except (ConnectionError, OSError, socket.error) as error:
-#         print_callback(
-#             f"\033[31m[ERROR]\033[0m Failed to send {filepath}: {error}"
-#         )
-
-
-# def send_file_async(
-#     sock: socket.socket,
-#     filepath: str,
-#     print_callback: Callable[[str], None],
-# ) -> threading.Thread:
-#     callback = print_callback or print
-#     worker = threading.Thread(
-#         target=_send_file,
-#         args=(sock, filepath, callback),
-#         name=f"send-file-{os.path.basename(filepath)}",
-#         daemon=True,
-#     )
-#     worker.start()
-#     return worker
-
-
 def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], None]) -> None:
+    """Connect to peer over a dedicated TCP socket and stream filepath."""
     sock = None
     try:
-        # 1. Look up peer IP/port and our own name safely
         with shared_state.state_lock:
             peer_info = shared_state.online_users.get(peer_name)
             my_name = shared_state.my_info["name"]
@@ -145,17 +103,14 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
         file_size = os.path.getsize(filepath)
         filename = os.path.basename(filepath).replace("|", "_")
 
-        # 2. Open a dedicated TCP socket for this file transfer
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5.0)  # Avoid hanging forever if peer just went offline
+        sock.settimeout(5.0)
         sock.connect((peer_info["ip"], peer_info["port"]))
-        sock.settimeout(None)  # Remove timeout for large file transfer
+        sock.settimeout(None)
 
-        # 3. Identify sender (without overwriting chat socket), then send header
         sock.sendall(protocol.encode_tcp_file_ident(my_name))
         sock.sendall(protocol.encode_tcp_file_header(filename, file_size))
 
-        # 4. Stream file chunks
         sent = 0
         with open(filepath, "rb") as file:
             while True:
@@ -170,7 +125,6 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
                     f"{percent}% ({sent}/{file_size} bytes)"
                 )
 
-        # 5. Tell receiver's peer_listener to exit cleanly
         sock.sendall(protocol.encode_tcp_bye())
         print_callback(f"[OK] Finished sending {filename}")
 
@@ -185,6 +139,7 @@ def _send_file(peer_name: str, filepath: str, print_callback: Callable[[str], No
 
 
 def send_file_async(peer_name: str, filepath: str, print_callback: Optional[Callable[[str], None]] = None) -> threading.Thread:
+    """Send filepath to peer_name in a background daemon thread."""
     callback = print_callback or print
     worker = threading.Thread(
         target=_send_file,
